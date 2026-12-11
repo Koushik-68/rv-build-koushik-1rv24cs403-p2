@@ -5,7 +5,7 @@
 - **URL:** `http://127.0.0.1:5000`
 
 ## My first prompt
-- **Tool:** `Antigravity`
+- **Tool:** Gemini + Claude
 - **Exact verbatim prompt:**
 
 > Do NOT write any application code yet. Read `p2_expected_cod.csv` and `p2_collections.csv` in this folder to verify all row IDs, and create ONLY a file named `ASSUMPTIONS.md` in the root directory implementing MY exact reconciliation calls below (plus any additional row IDs beyond row 28 if present in the CSVs—list them explicitly by real `shipment_id` and `rider_id`):
