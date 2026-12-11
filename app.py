@@ -1,6 +1,8 @@
 import csv
 import os
+import re
 from collections import defaultdict
+from datetime import datetime
 from flask import Flask, render_template_string
 
 app = Flask(__name__)
@@ -9,11 +11,53 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 EXPECTED_CSV = os.path.join(BASE_DIR, "p2_expected_cod.csv")
 COLLECTIONS_CSV = os.path.join(BASE_DIR, "p2_collections.csv")
 
+TIMESTAMP_FORMATS = (
+    "%Y-%m-%d %H:%M",
+    "%Y-%m-%d %H:%M:%S",
+    "%d/%m/%Y %H:%M",
+    "%d/%m/%Y %H:%M:%S",
+    "%Y/%m/%d %H:%M",
+    "%Y/%m/%d %H:%M:%S",
+)
 
-def parse_amount(raw: str) -> float:
-    """Strip whitespace and commas from numeric strings and convert to float."""
-    cleaned = raw.strip().replace(",", "")
-    return float(cleaned)
+
+def natural_sort_key(value: str) -> list[tuple[int, int | str]]:
+    """Return a sort key that orders numeric suffixes naturally (e.g., R2 before R10)."""
+    parts = re.findall(r"\d+|\D+", value.strip().upper())
+    return [(0, int(p)) if p.isdigit() else (1, p) for p in parts]
+
+
+def parse_amount(raw: str) -> tuple[float | None, str | None]:
+    """Strip whitespace, currency symbols (Rs, ₹), and commas; return (float, error)."""
+    if raw is None:
+        return None, "Empty amount"
+    cleaned = raw.strip()
+    if not cleaned:
+        return None, "Empty amount"
+    cleaned = re.sub(r"(?i)\b(?:rs\.?|inr)\b|₹", "", cleaned)
+    cleaned = cleaned.replace(",", "").strip()
+    try:
+        return float(cleaned), None
+    except ValueError:
+        return None, f"Malformed amount ({raw.strip()})"
+
+
+def parse_timestamp(raw: str) -> datetime | None:
+    """Parse collected_at across common formats and ISO-8601 without crashing."""
+    if not raw:
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    for fmt in TIMESTAMP_FORMATS:
+        try:
+            return datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).replace(tzinfo=None)
+    except ValueError:
+        return None
 
 
 def fmt_num(value: float) -> str:
@@ -37,48 +81,83 @@ def load_csv(path: str) -> list[dict[str, str]]:
     with open(path, mode="r", encoding="utf-8-sig", newline="") as f:
         reader = csv.DictReader(f)
         for row in reader:
-            cleaned = {k.strip(): (v.strip() if v is not None else "") for k, v in row.items()}
+            cleaned = {
+                (k.strip() if k is not None else ""): (v.strip() if v is not None else "")
+                for k, v in row.items()
+            }
             rows.append(cleaned)
     return rows
 
 
 def reconcile() -> dict:
-    """Run full COD reconciliation strictly following ASSUMPTIONS.md."""
+    """Run dynamic, O(N) COD reconciliation strictly following ASSUMPTIONS.md."""
     expected_rows = load_csv(EXPECTED_CSV)
     collection_rows = load_csv(COLLECTIONS_CSV)
 
     expected_by_shipment: dict[str, dict] = {}
     rider_expected_total: dict[str, float] = defaultdict(float)
     all_riders: set[str] = set()
+    mismatches_by_rider: dict[str, list[dict]] = defaultdict(list)
 
     for row in expected_rows:
-        shipment_id = row["shipment_id"]
-        rider_id = row["rider_id"]
-        expected_amount = parse_amount(row["expected_amount"])
-        expected_by_shipment[shipment_id] = {
-            "shipment_id": shipment_id,
-            "rider_id": rider_id,
-            "expected_amount": expected_amount,
-        }
-        rider_expected_total[rider_id] += expected_amount
+        shipment_id = row.get("shipment_id", "").strip().upper()
+        rider_id = row.get("rider_id", "").strip().upper()
+        if not shipment_id or not rider_id:
+            continue
         all_riders.add(rider_id)
 
-    # Deduplicate exact duplicate collection entries on (rider_id, shipment_id, amount, mode)
+        expected_amount, err = parse_amount(row.get("expected_amount", ""))
+        if err is not None or expected_amount is None:
+            mismatches_by_rider[rider_id].append({
+                "shipment_id": shipment_id,
+                "expected": 0.0,
+                "collected": 0.0,
+                "mode": "-",
+                "reason": f"Malformed expected COD amount ({row.get('expected_amount', '')})",
+            })
+            continue
+
+        if shipment_id in expected_by_shipment:
+            expected_by_shipment[shipment_id]["expected_amount"] += expected_amount
+        else:
+            expected_by_shipment[shipment_id] = {
+                "shipment_id": shipment_id,
+                "rider_id": rider_id,
+                "expected_amount": expected_amount,
+            }
+        rider_expected_total[rider_id] += expected_amount
+
+    # O(N) deduplication on (rider_id, shipment_id, amount, mode)
     seen_keys: set[tuple[str, str, float, str]] = set()
     deduped_collections: list[dict] = []
     duplicate_audit: list[dict] = []
-    timestamps: list[str] = []
+    parsed_timestamps: list[tuple[datetime, str]] = []
 
     for row in collection_rows:
-        rider_id = row["rider_id"]
-        shipment_id = row["shipment_id"]
-        amount = parse_amount(row["amount"])
-        mode = row["mode"].upper()
-        collected_at = row.get("collected_at", "")
-        if collected_at:
-            timestamps.append(collected_at)
+        rider_id = row.get("rider_id", "").strip().upper()
+        shipment_id = row.get("shipment_id", "").strip().upper()
+        mode = row.get("mode", "").strip().upper() or "-"
+        collected_at = row.get("collected_at", "").strip()
+
+        if not rider_id or not shipment_id:
+            continue
 
         all_riders.add(rider_id)
+        dt = parse_timestamp(collected_at)
+        if dt is not None:
+            parsed_timestamps.append((dt, collected_at))
+
+        amount, err = parse_amount(row.get("amount", ""))
+        if err is not None or amount is None:
+            mismatches_by_rider[rider_id].append({
+                "shipment_id": shipment_id,
+                "expected": 0.0,
+                "collected": 0.0,
+                "mode": mode,
+                "reason": f"Invalid non-numeric collection amount ({row.get('amount', '')})",
+            })
+            continue
+
         dedup_key = (rider_id, shipment_id, amount, mode)
         if dedup_key in seen_keys:
             duplicate_audit.append({
@@ -102,9 +181,10 @@ def reconcile() -> dict:
     rider_valid_total: dict[str, float] = defaultdict(float)
     rider_cash_total: dict[str, float] = defaultdict(float)
     rider_upi_total: dict[str, float] = defaultdict(float)
-    mismatches_by_rider: dict[str, list[dict]] = defaultdict(list)
 
-    valid_collections_by_shipment: dict[str, list[dict]] = defaultdict(list)
+    # Group valid (> 0) collections by shipment and by (rider_id, shipment_id)
+    # so multiple distinct payments (e.g. split Cash + UPI) are summed cleanly.
+    valid_by_shipment: dict[str, list[dict]] = defaultdict(list)
     valid_by_rider_shipment: dict[tuple[str, str], list[dict]] = defaultdict(list)
 
     for col in deduped_collections:
@@ -113,14 +193,13 @@ def reconcile() -> dict:
         amount = col["amount"]
         mode = col["mode"]
 
-        if amount < 0:
-            # Reject negative collection amount; exclude from valid collected total
+        if amount <= 0:
             mismatches_by_rider[rider_id].append({
                 "shipment_id": shipment_id,
                 "expected": 0.0,
                 "collected": amount,
                 "mode": mode,
-                "reason": f"Invalid negative collection amount ({fmt_num(amount)})",
+                "reason": f"Invalid negative/zero collection amount ({fmt_num(amount)})",
             })
             continue
 
@@ -130,34 +209,50 @@ def reconcile() -> dict:
         elif mode == "UPI":
             rider_upi_total[rider_id] += amount
 
-        valid_collections_by_shipment[shipment_id].append(col)
+        valid_by_shipment[shipment_id].append(col)
         valid_by_rider_shipment[(rider_id, shipment_id)].append(col)
 
     prepaid_audit: list[dict] = []
 
-    # Check every expected shipment
+    # Evaluate every expected shipment
     for shipment_id, exp in expected_by_shipment.items():
         assigned_rider = exp["rider_id"]
         expected_amount = exp["expected_amount"]
         assigned_cols = valid_by_rider_shipment.get((assigned_rider, shipment_id), [])
+        all_cols_for_shipment = valid_by_shipment.get(shipment_id, [])
 
-        if expected_amount == 0 and not assigned_cols:
-            prepaid_audit.append(exp)
+        if abs(expected_amount) < 1e-9:
+            if not all_cols_for_shipment:
+                prepaid_audit.append(exp)
+            elif assigned_cols:
+                collected_sum = sum(c["amount"] for c in assigned_cols)
+                modes_str = ", ".join(dict.fromkeys(c["mode"] for c in assigned_cols))
+                mismatches_by_rider[assigned_rider].append({
+                    "shipment_id": shipment_id,
+                    "expected": 0.0,
+                    "collected": collected_sum,
+                    "mode": modes_str,
+                    "reason": (
+                        f"Unexpected COD collection on Prepaid order "
+                        f"(Expected Rs 0, Collected Rs {fmt_num(collected_sum)})"
+                    ),
+                })
             continue
 
         if assigned_cols:
             collected_sum = sum(c["amount"] for c in assigned_cols)
             modes_str = ", ".join(dict.fromkeys(c["mode"] for c in assigned_cols))
-            if abs(collected_sum - expected_amount) > 1e-9:
-                if collected_sum < expected_amount:
+            variance = collected_sum - expected_amount
+            if abs(variance) > 1e-9:
+                if variance < 0:
                     reason = (
                         f"Short collection (Expected Rs {fmt_num(expected_amount)}, "
-                        f"Collected Rs {fmt_num(collected_sum)})"
+                        f"Collected Rs {fmt_num(collected_sum)}, Variance {fmt_diff(variance)})"
                     )
                 else:
                     reason = (
-                        f"Excess collection (Expected Rs {fmt_num(expected_amount)}, "
-                        f"Collected Rs {fmt_num(collected_sum)})"
+                        f"Over collection (Expected Rs {fmt_num(expected_amount)}, "
+                        f"Collected Rs {fmt_num(collected_sum)}, Variance {fmt_diff(variance)})"
                     )
                 mismatches_by_rider[assigned_rider].append({
                     "shipment_id": shipment_id,
@@ -167,9 +262,11 @@ def reconcile() -> dict:
                     "reason": reason,
                 })
         else:
-            other_cols = valid_collections_by_shipment.get(shipment_id, [])
+            other_cols = [c for c in all_cols_for_shipment if c["rider_id"] != assigned_rider]
             if other_cols:
-                wrong_riders = ", ".join(dict.fromkeys(c["rider_id"] for c in other_cols))
+                wrong_riders = ", ".join(
+                    sorted(dict.fromkeys(c["rider_id"] for c in other_cols), key=natural_sort_key)
+                )
                 reason = f"Missing collection — collected by wrong rider {wrong_riders}"
             else:
                 reason = "Uncollected / Missing from collections"
@@ -181,21 +278,17 @@ def reconcile() -> dict:
                 "reason": reason,
             })
 
-    # Check valid collections for unlisted shipments or wrong-rider collections
-    for col in deduped_collections:
-        if col["amount"] < 0:
-            continue
-        col_rider = col["rider_id"]
-        shipment_id = col["shipment_id"]
-        amount = col["amount"]
-        mode = col["mode"]
+    # Evaluate grouped valid collections for unlisted shipments or cross-rider collections
+    for (col_rider, shipment_id), cols in valid_by_rider_shipment.items():
+        collected_sum = sum(c["amount"] for c in cols)
+        modes_str = ", ".join(dict.fromkeys(c["mode"] for c in cols))
 
         if shipment_id not in expected_by_shipment:
             mismatches_by_rider[col_rider].append({
                 "shipment_id": shipment_id,
                 "expected": 0.0,
-                "collected": amount,
-                "mode": mode,
+                "collected": collected_sum,
+                "mode": modes_str,
                 "reason": "Unlisted shipment ID (not in expected COD)",
             })
         else:
@@ -204,15 +297,15 @@ def reconcile() -> dict:
                 mismatches_by_rider[col_rider].append({
                     "shipment_id": shipment_id,
                     "expected": 0.0,
-                    "collected": amount,
-                    "mode": mode,
+                    "collected": collected_sum,
+                    "mode": modes_str,
                     "reason": (
-                        f"Wrong rider & amount mismatch (assigned to {exp['rider_id']} "
-                        f"for Rs {fmt_num(exp['expected_amount'])}, collected Rs {fmt_num(amount)})"
+                        f"Wrong rider & amount mismatch: assigned to {exp['rider_id']} "
+                        f"for Rs {fmt_num(exp['expected_amount'])}, collected Rs {fmt_num(collected_sum)}"
                     ),
                 })
 
-    sorted_riders = sorted(all_riders)
+    sorted_riders = sorted(all_riders, key=natural_sort_key)
     rider_summaries: list[dict] = []
     grand_expected = 0.0
     grand_collected = 0.0
@@ -226,7 +319,10 @@ def reconcile() -> dict:
         cash_total = rider_cash_total[rider_id]
         upi_total = rider_upi_total[rider_id]
         diff = col_total - exp_total
-        rider_mismatches = sorted(mismatches_by_rider[rider_id], key=lambda x: x["shipment_id"])
+        rider_mismatches = sorted(
+            mismatches_by_rider[rider_id],
+            key=lambda x: natural_sort_key(x["shipment_id"]),
+        )
 
         if abs(diff) < 1e-9:
             diff_class = "diff-zero"
@@ -261,6 +357,9 @@ def reconcile() -> dict:
     else:
         grand_diff_class = "diff-excess"
 
+    timestamp_min = min(parsed_timestamps, key=lambda x: x[0])[1] if parsed_timestamps else "N/A"
+    timestamp_max = max(parsed_timestamps, key=lambda x: x[0])[1] if parsed_timestamps else "N/A"
+
     return {
         "riders": rider_summaries,
         "totals": {
@@ -273,9 +372,9 @@ def reconcile() -> dict:
             "mismatch_count": grand_mismatches,
         },
         "duplicate_audit": duplicate_audit,
-        "prepaid_audit": prepaid_audit,
-        "timestamp_min": min(timestamps) if timestamps else "N/A",
-        "timestamp_max": max(timestamps) if timestamps else "N/A",
+        "prepaid_audit": sorted(prepaid_audit, key=lambda x: natural_sort_key(x["shipment_id"])),
+        "timestamp_min": timestamp_min,
+        "timestamp_max": timestamp_max,
     }
 
 
@@ -292,7 +391,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       --border: #e2e8f0;
       --text: #0f172a;
       --muted: #64748b;
-      --header-bg: #1e293b;
       --green-bg: #dcfce7;
       --green-text: #166534;
       --red-bg: #fee2e2;
@@ -309,19 +407,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       color: var(--text);
       line-height: 1.5;
     }
-    .container {
-      max-width: 1080px;
-      margin: 0 auto;
-    }
-    h1 {
-      margin: 0 0 4px 0;
-      font-size: 1.65rem;
-    }
-    .subtitle {
-      margin: 0 0 20px 0;
-      color: var(--muted);
-      font-size: 0.95rem;
-    }
+    .container { max-width: 1100px; margin: 0 auto; }
+    h1 { margin: 0 0 4px 0; font-size: 1.65rem; }
+    .subtitle { margin: 0 0 20px 0; color: var(--muted); font-size: 0.95rem; }
     .card {
       background: var(--card);
       border: 1px solid var(--border);
@@ -330,30 +418,46 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       margin-bottom: 20px;
       box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
     }
-    h2 {
-      margin: 0 0 14px 0;
-      font-size: 1.15rem;
+    h2 { margin: 0 0 14px 0; font-size: 1.15rem; }
+    .filter-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      align-items: center;
+      margin-bottom: 16px;
     }
-    table {
-      width: 100%;
-      border-collapse: collapse;
-      font-size: 0.92rem;
+    .filter-bar label {
+      font-size: 0.88rem;
+      font-weight: 600;
+      color: #334155;
     }
+    .filter-bar select,
+    .filter-bar input {
+      padding: 7px 10px;
+      border: 1px solid #cbd5e1;
+      border-radius: 6px;
+      font-size: 0.9rem;
+      background: #fff;
+    }
+    .filter-bar input { min-width: 240px; flex: 1; max-width: 360px; }
+    .filter-bar button {
+      padding: 7px 12px;
+      border: 1px solid #cbd5e1;
+      border-radius: 6px;
+      background: #f1f5f9;
+      cursor: pointer;
+      font-size: 0.86rem;
+    }
+    .filter-bar button:hover { background: #e2e8f0; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.92rem; }
     th, td {
       padding: 10px 12px;
       border-bottom: 1px solid var(--border);
       text-align: left;
       vertical-align: top;
     }
-    th {
-      background: #f1f5f9;
-      font-weight: 600;
-      color: #334155;
-    }
-    th.num, td.num {
-      text-align: right;
-      font-variant-numeric: tabular-nums;
-    }
+    th { background: #f1f5f9; font-weight: 600; color: #334155; }
+    th.num, td.num { text-align: right; font-variant-numeric: tabular-nums; }
     tr.totals-row td {
       font-weight: 700;
       background: #f8fafc;
@@ -377,12 +481,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     .diff-zero { background: var(--green-bg); color: var(--green-text); }
     .diff-short { background: var(--red-bg); color: var(--red-text); }
     .diff-excess { background: var(--blue-bg); color: var(--blue-text); }
-    .rider-section {
-      margin-bottom: 18px;
-    }
-    .rider-section:last-child {
-      margin-bottom: 0;
-    }
+    .rider-section { margin-bottom: 18px; }
+    .rider-section:last-child { margin-bottom: 0; }
     .rider-header {
       display: flex;
       justify-content: space-between;
@@ -394,28 +494,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       font-weight: 600;
       margin-bottom: 8px;
     }
-    .no-mismatch {
-      color: var(--green-text);
-      font-size: 0.9rem;
-      padding: 6px 12px;
-    }
-    .audit-footer {
-      font-size: 0.88rem;
-      color: #334155;
-    }
-    .audit-footer ul {
-      margin: 8px 0 0 0;
-      padding-left: 20px;
-    }
-    .audit-footer li {
-      margin-bottom: 4px;
-    }
-    code {
-      background: #f1f5f9;
-      padding: 1px 5px;
-      border-radius: 4px;
-      font-size: 0.86em;
-    }
+    .no-mismatch { color: var(--green-text); font-size: 0.9rem; padding: 6px 12px; }
+    .audit-footer { font-size: 0.88rem; color: #334155; }
+    .audit-footer ul { margin: 8px 0 0 0; padding-left: 20px; }
+    .audit-footer li { margin-bottom: 4px; }
+    code { background: #f1f5f9; padding: 1px 5px; border-radius: 4px; font-size: 0.86em; }
+    .hidden { display: none !important; }
   </style>
 </head>
 <body>
@@ -424,8 +508,23 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     <p class="subtitle">End-of-day comparison of expected COD vs. valid collections per rider</p>
 
     <div class="card">
+      <div class="filter-bar">
+        <label for="riderFilter">Rider:</label>
+        <select id="riderFilter">
+          <option value="ALL">All Riders ({{ report.riders|length }})</option>
+          {% for r in report.riders %}
+          <option value="{{ r.rider_id }}">{{ r.rider_id }}</option>
+          {% endfor %}
+        </select>
+
+        <label for="searchInput">Search:</label>
+        <input id="searchInput" type="text" placeholder="Filter by shipment ID or reason (e.g. SF3022, wrong rider)...">
+
+        <button type="button" id="resetFilters">Reset</button>
+      </div>
+
       <h2>Per-Rider Reconciliation Summary</h2>
-      <table>
+      <table id="summaryTable">
         <thead>
           <tr>
             <th>Rider ID</th>
@@ -437,7 +536,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         </thead>
         <tbody>
           {% for r in report.riders %}
-          <tr>
+          <tr class="summary-row" data-rider="{{ r.rider_id }}">
             <td><strong>{{ r.rider_id }}</strong></td>
             <td class="num">{{ fmt_num(r.expected) }}</td>
             <td class="num">
@@ -469,7 +568,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     <div class="card">
       <h2>Non-Matching Shipments Breakdown (Per Rider)</h2>
       {% for r in report.riders %}
-      <div class="rider-section">
+      <div class="rider-section" data-rider="{{ r.rider_id }}">
         <div class="rider-header">
           <span>Rider {{ r.rider_id }}</span>
           <span>{{ r.mismatch_count }} {{ "mismatch" if r.mismatch_count == 1 else "mismatches" }}</span>
@@ -487,7 +586,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           </thead>
           <tbody>
             {% for m in r.mismatches %}
-            <tr>
+            <tr class="mismatch-row" data-search="{{ (r.rider_id ~ ' ' ~ m.shipment_id ~ ' ' ~ m.mode ~ ' ' ~ m.reason)|lower }}">
               <td><code>{{ m.shipment_id }}</code></td>
               <td class="num">{{ fmt_num(m.expected) }}</td>
               <td class="num">{{ fmt_num(m.collected) }}</td>
@@ -534,6 +633,53 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       </ul>
     </div>
   </div>
+
+  <script>
+    (function () {
+      const riderFilter = document.getElementById("riderFilter");
+      const searchInput = document.getElementById("searchInput");
+      const resetBtn = document.getElementById("resetFilters");
+
+      function applyFilters() {
+        const selectedRider = riderFilter.value;
+        const query = searchInput.value.trim().toLowerCase();
+
+        document.querySelectorAll(".summary-row").forEach((row) => {
+          const matchRider = selectedRider === "ALL" || row.dataset.rider === selectedRider;
+          row.classList.toggle("hidden", !matchRider);
+        });
+
+        document.querySelectorAll(".rider-section").forEach((section) => {
+          const matchRider = selectedRider === "ALL" || section.dataset.rider === selectedRider;
+          if (!matchRider) {
+            section.classList.add("hidden");
+            return;
+          }
+          const rows = section.querySelectorAll(".mismatch-row");
+          if (!query) {
+            section.classList.remove("hidden");
+            rows.forEach((r) => r.classList.remove("hidden"));
+            return;
+          }
+          let visibleCount = 0;
+          rows.forEach((r) => {
+            const matchesText = r.dataset.search.includes(query);
+            r.classList.toggle("hidden", !matchesText);
+            if (matchesText) visibleCount++;
+          });
+          section.classList.toggle("hidden", visibleCount === 0);
+        });
+      }
+
+      riderFilter.addEventListener("change", applyFilters);
+      searchInput.addEventListener("input", applyFilters);
+      resetBtn.addEventListener("click", () => {
+        riderFilter.value = "ALL";
+        searchInput.value = "";
+        applyFilters();
+      });
+    })();
+  </script>
 </body>
 </html>
 """
