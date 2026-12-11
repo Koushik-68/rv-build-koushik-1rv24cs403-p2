@@ -500,6 +500,37 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     .audit-footer li { margin-bottom: 4px; }
     code { background: #f1f5f9; padding: 1px 5px; border-radius: 4px; font-size: 0.86em; }
     .hidden { display: none !important; }
+    .filter-bar button.primary {
+      background: #1e293b;
+      color: #ffffff;
+      border-color: #1e293b;
+      font-weight: 600;
+    }
+    .filter-bar button.primary:hover { background: #334155; }
+    .filter-banner {
+      padding: 9px 12px;
+      margin-bottom: 16px;
+      border-radius: 6px;
+      background: #f1f5f9;
+      border: 1px solid var(--border);
+      font-size: 0.88rem;
+      color: #334155;
+      font-weight: 500;
+    }
+    .filter-banner.empty {
+      background: var(--red-bg);
+      color: var(--red-text);
+      border-color: #fecaca;
+    }
+    tr.mismatch-row.match-highlight td { background: #fef9c3; }
+    .no-results-msg {
+      padding: 14px;
+      text-align: center;
+      color: var(--red-text);
+      background: var(--red-bg);
+      border-radius: 6px;
+      font-weight: 500;
+    }
   </style>
 </head>
 <body>
@@ -519,8 +550,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
         <label for="searchInput">Search:</label>
         <input id="searchInput" type="text" placeholder="Filter by shipment ID or reason (e.g. SF3022, wrong rider)...">
-
+        <button type="button" id="searchBtn" class="primary">Search</button>
         <button type="button" id="resetFilters">Reset</button>
+      </div>
+
+      <div id="filterBanner" class="filter-banner">
+        Showing all {{ report.riders|length }} riders and {{ report.totals.mismatch_count }} non-matching shipment records
       </div>
 
       <h2>Per-Rider Reconciliation Summary</h2>
@@ -567,6 +602,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
     <div class="card">
       <h2>Non-Matching Shipments Breakdown (Per Rider)</h2>
+      <div id="noResultsMsg" class="no-results-msg hidden">No matching shipments or riders found</div>
       {% for r in report.riders %}
       <div class="rider-section" data-rider="{{ r.rider_id }}">
         <div class="rider-header">
@@ -638,46 +674,114 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     (function () {
       const riderFilter = document.getElementById("riderFilter");
       const searchInput = document.getElementById("searchInput");
+      const searchBtn = document.getElementById("searchBtn");
       const resetBtn = document.getElementById("resetFilters");
+      const filterBanner = document.getElementById("filterBanner");
+      const noResultsMsg = document.getElementById("noResultsMsg");
+
+      const allSummaryRows = Array.from(document.querySelectorAll(".summary-row"));
+      const allSections = Array.from(document.querySelectorAll(".rider-section"));
+      const allMismatchRows = Array.from(document.querySelectorAll(".mismatch-row"));
+      const totalRiders = allSummaryRows.length;
+      const totalShipments = allMismatchRows.length;
 
       function applyFilters() {
         const selectedRider = riderFilter.value;
-        const query = searchInput.value.trim().toLowerCase();
+        const rawQuery = searchInput.value.trim();
+        const query = rawQuery.toLowerCase();
+        const isFiltered = selectedRider !== "ALL" || query.length > 0;
 
-        document.querySelectorAll(".summary-row").forEach((row) => {
-          const matchRider = selectedRider === "ALL" || row.dataset.rider === selectedRider;
-          row.classList.toggle("hidden", !matchRider);
-        });
+        let visibleRiders = 0;
+        let visibleShipments = 0;
 
-        document.querySelectorAll(".rider-section").forEach((section) => {
+        allSections.forEach((section) => {
           const matchRider = selectedRider === "ALL" || section.dataset.rider === selectedRider;
+          const rows = Array.from(section.querySelectorAll(".mismatch-row"));
+
           if (!matchRider) {
             section.classList.add("hidden");
+            rows.forEach((r) => r.classList.remove("match-highlight"));
             return;
           }
-          const rows = section.querySelectorAll(".mismatch-row");
+
           if (!query) {
             section.classList.remove("hidden");
-            rows.forEach((r) => r.classList.remove("hidden"));
+            rows.forEach((r) => {
+              r.classList.remove("hidden", "match-highlight");
+            });
+            visibleRiders++;
+            visibleShipments += rows.length;
             return;
           }
-          let visibleCount = 0;
+
+          let sectionMatches = 0;
           rows.forEach((r) => {
             const matchesText = r.dataset.search.includes(query);
             r.classList.toggle("hidden", !matchesText);
-            if (matchesText) visibleCount++;
+            r.classList.toggle("match-highlight", matchesText);
+            if (matchesText) sectionMatches++;
           });
-          section.classList.toggle("hidden", visibleCount === 0);
+          section.classList.toggle("hidden", sectionMatches === 0);
+          if (sectionMatches > 0) {
+            visibleRiders++;
+            visibleShipments += sectionMatches;
+          }
         });
+
+        allSummaryRows.forEach((row) => {
+          const rider = row.dataset.rider;
+          const matchRider = selectedRider === "ALL" || rider === selectedRider;
+          if (!query) {
+            row.classList.toggle("hidden", !matchRider);
+          } else {
+            const sec = allSections.find((s) => s.dataset.rider === rider);
+            const secVisible = sec && !sec.classList.contains("hidden");
+            row.classList.toggle("hidden", !(matchRider && secVisible));
+          }
+        });
+
+        if (!isFiltered) {
+          filterBanner.classList.remove("empty");
+          noResultsMsg.classList.add("hidden");
+          filterBanner.textContent =
+            "Showing all " + totalRiders + " riders and " + totalShipments + " non-matching shipment records";
+        } else if (visibleShipments === 0 && (query || visibleRiders === 0)) {
+          filterBanner.classList.add("empty");
+          noResultsMsg.classList.remove("hidden");
+          filterBanner.textContent = "No matching shipments or riders found";
+        } else {
+          filterBanner.classList.remove("empty");
+          noResultsMsg.classList.add("hidden");
+          const parts = [];
+          if (selectedRider !== "ALL") parts.push("Rider: " + selectedRider);
+          if (rawQuery) parts.push('Query: "' + rawQuery + '"');
+          const context = parts.length ? " (" + parts.join(", ") + ")" : "";
+          filterBanner.textContent =
+            "Search results: Showing " +
+            visibleRiders +
+            " rider(s) and " +
+            visibleShipments +
+            " matching shipment(s)" +
+            context;
+        }
       }
 
       riderFilter.addEventListener("change", applyFilters);
       searchInput.addEventListener("input", applyFilters);
+      searchInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          applyFilters();
+        }
+      });
+      searchBtn.addEventListener("click", applyFilters);
       resetBtn.addEventListener("click", () => {
         riderFilter.value = "ALL";
         searchInput.value = "";
         applyFilters();
       });
+
+      applyFilters();
     })();
   </script>
 </body>
